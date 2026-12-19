@@ -1,4 +1,5 @@
 
+
 const FIXED_TASKS = [
   "DVCP4 點檢確認",
   "DVCP5 點檢確認",
@@ -75,6 +76,38 @@ export default {
         }
       }
 
+      async function pushGroup(message) {
+        const setting = await env.DB.prepare(
+          `SELECT setting_value
+           FROM bot_settings
+           WHERE setting_key = 'line_group_id'`
+        ).first();
+
+        if (!setting?.setting_value) {
+          console.error("尚未記錄 LINE 管理群組 ID。");
+          return;
+        }
+
+        const result = await fetch(
+          "https://api.line.me/v2/bot/message/push",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`
+            },
+            body: JSON.stringify({
+              to: setting.setting_value,
+              messages: [{ type: "text", text: message }]
+            })
+          }
+        );
+
+        if (!result.ok) {
+          console.error("LINE push error:", await result.text());
+        }
+      }
+
       async function getMember(userId) {
         return await env.DB.prepare(
           `SELECT line_user_id, display_name, role, shift
@@ -95,7 +128,8 @@ export default {
         if (!userId) return "自由承接";
 
         const member = await env.DB.prepare(
-          `SELECT display_name FROM members
+          `SELECT display_name
+           FROM members
            WHERE line_user_id = ?`
         ).bind(userId).first();
 
@@ -162,7 +196,8 @@ export default {
             "我的任務：查詢處理中任務\n" +
             "完成：回報任務完成\n" +
             "批次新增任務：批次新增\n" +
-            "批次新增任務 夜班 莫堡安：指定批次負責人"
+            "批次新增任務 夜班 莫堡安：指定批次負責人\n\n" +
+            "系統規則：任務發布30分鐘無人承接，將自動強制派工。"
           );
           continue;
         }
@@ -369,7 +404,7 @@ export default {
             `任務內容：${title}\n` +
             `負責班別：${shift}\n` +
             `指定負責人：${assigneeName}\n` +
-            `目前狀態：待接收`
+            `逾時規則：30分鐘未承接將自動強制派工給指定人員。`
           );
           continue;
         }
@@ -440,7 +475,8 @@ export default {
             `建立數量：${titles.length}筆\n` +
             `負責班別：${shift || "不限"}\n` +
             `負責人：${assigneeName || "自由承接"}\n` +
-            `狀態：${status}\n\n` +
+            `狀態：${status}\n` +
+            `逾時規則：30分鐘未承接將自動強制派工。\n\n` +
             titles.map((title, i) =>
               `#${results[i]?.meta?.last_row_id ?? "已建立"} ${title}`
             ).join("\n")
@@ -464,7 +500,7 @@ export default {
 
           await reply(
             token,
-            `任務建立成功！\n編號：${result.meta.last_row_id}\n內容：${title}\n狀態：待承接`
+            `任務建立成功！\n編號：${result.meta.last_row_id}\n內容：${title}\n狀態：待承接\n逾時規則：30分鐘未承接將自動派工給林奕圻。`
           );
           continue;
         }
@@ -514,22 +550,110 @@ export default {
     }
   },
 
-  // 每日自動發布固定任務
+  // 定時檢查逾時任務及每日固定任務
   async scheduled(controller, env, ctx) {
     try {
+      // 找出發布超過30分鐘，仍未有人承接的任務
+      const overdue = await env.DB.prepare(
+        `SELECT id, title, assignee, shift
+         FROM tasks
+         WHERE status IN ('待承接', '待接收')
+           AND accepted_by IS NULL
+           AND datetime(created_at, '+30 minutes') <= datetime('now')
+         ORDER BY id ASC`
+      ).all();
+
+      const tasks = overdue.results || [];
+      const dispatched = [];
+
+      // 找到自由承接任務的預設派工對象
+      let defaultAssignee = null;
+
+      if (tasks.some(task => !task.assignee)) {
+        defaultAssignee = await env.DB.prepare(
+          `SELECT line_user_id, display_name
+           FROM members
+           WHERE display_name = '林奕圻'
+             AND role = '組長'
+             AND active = 1
+           LIMIT 1`
+        ).first();
+      }
+
+      for (const task of tasks) {
+        // 已指定任務派給原指定組長；自由任務派給林奕圻
+        const targetId = task.assignee || defaultAssignee?.line_user_id;
+
+        if (!targetId) {
+          console.error(
+            `任務 #${task.id} 無法派工：找不到有效的林奕圻帳號。`
+          );
+          continue;
+        }
+
+        const targetName = task.assignee
+          ? await getMemberName(env, targetId)
+          : "林奕圻";
+
+        // 條件式更新，避免同一任務被重複派工
+        const update = await env.DB.prepare(
+          `UPDATE tasks
+           SET assignee = COALESCE(assignee, ?),
+               accepted_by = ?,
+               accepted_at = CURRENT_TIMESTAMP,
+               status = '處理中'
+           WHERE id = ?
+             AND status IN ('待承接', '待接收')
+             AND accepted_by IS NULL
+             AND datetime(created_at, '+30 minutes') <= datetime('now')`
+        ).bind(targetId, targetId, task.id).run();
+
+        if (update.meta.changes !== 1) continue;
+
+        await env.DB.prepare(
+          `INSERT INTO task_logs
+           (task_id, operator, action, detail)
+           VALUES (?, 'SYSTEM', '逾時自動派工', ?)`
+        ).bind(
+          task.id,
+          `發布超過30分鐘無人承接，系統強制派工給 ${targetName}。`
+        ).run();
+
+        dispatched.push({
+          id: task.id,
+          title: task.title,
+          name: targetName,
+          shift: task.shift || "不限"
+        });
+      }
+
+      // 公告逾時自動派工結果
+      if (dispatched.length > 0) {
+        const message =
+          "【逾時自動強制派工公告】\n\n" +
+          "以下任務發布超過30分鐘仍無人承接，系統已自動派工：\n\n" +
+          dispatched.map(task =>
+            `#${task.id} ${task.title}\n` +
+            `班別：${task.shift}\n` +
+            `強制負責人：${task.name}\n` +
+            `狀態：處理中`
+          ).join("\n\n");
+
+        await pushScheduledGroup(env, message);
+      }
+
+      // 每日固定任務排程：UTC 00:10（日班）、12:10（夜班）
       const date = new Date(controller.scheduledTime);
       const hour = date.getUTCHours();
+      const minute = date.getUTCMinutes();
 
-      const shift = hour === 0
+      const shift = hour === 0 && minute === 10
         ? "日班"
-        : hour === 12
+        : hour === 12 && minute === 10
           ? "夜班"
           : null;
 
-      if (!shift) {
-        console.error("未知的排程時間：", date.toISOString());
-        return;
-      }
+      if (!shift) return;
 
       const setting = await env.DB.prepare(
         `SELECT setting_value
@@ -542,7 +666,6 @@ export default {
         return;
       }
 
-      const groupId = setting.setting_value;
       const statements = FIXED_TASKS.map(title =>
         env.DB.prepare(
           `INSERT INTO tasks
@@ -561,30 +684,57 @@ export default {
         `【${shift}每日固定任務】\n\n` +
         `發布時間：${shift === "日班" ? "08:10" : "20:10"}\n` +
         `建立數量：${FIXED_TASKS.length}筆\n` +
-        `狀態：待承接\n` +
-        `負責人：自由承接\n\n` +
+        `承接期限：30分鐘\n\n` +
         lines.join("\n");
 
-      const response = await fetch(
-        "https://api.line.me/v2/bot/message/push",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`
-          },
-          body: JSON.stringify({
-            to: groupId,
-            messages: [{ type: "text", text: message }]
-          })
-        }
-      );
+      await pushScheduledGroup(env, message);
 
-      if (!response.ok) {
-        console.error("LINE push error:", await response.text());
-      }
     } catch (error) {
       console.error("Scheduled task error:", error);
     }
   }
 };
+
+// 取得指定人員姓名
+async function getMemberName(env, userId) {
+  const member = await env.DB.prepare(
+    `SELECT display_name
+     FROM members
+     WHERE line_user_id = ?`
+  ).bind(userId).first();
+
+  return member?.display_name || "未登記人員";
+}
+
+// 定時任務發送群組訊息
+async function pushScheduledGroup(env, message) {
+  const setting = await env.DB.prepare(
+    `SELECT setting_value
+     FROM bot_settings
+     WHERE setting_key = 'line_group_id'`
+  ).first();
+
+  if (!setting?.setting_value) {
+    console.error("尚未記錄 LINE 管理群組 ID。");
+    return;
+  }
+
+  const response = await fetch(
+    "https://api.line.me/v2/bot/message/push",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`
+      },
+      body: JSON.stringify({
+        to: setting.setting_value,
+        messages: [{ type: "text", text: message }]
+      })
+    }
+  );
+
+  if (!response.ok) {
+    console.error("LINE push error:", await response.text());
+  }
+}
