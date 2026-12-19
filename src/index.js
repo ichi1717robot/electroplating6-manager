@@ -74,6 +74,12 @@ export default {
         const message = event.message.text.trim();
         const operator = event.source?.userId || "未知使用者";
 
+        if (message === "我的ID") {
+  await reply(
+    event.replyToken,
+    `你的 LINE User ID：\n${operator}`
+  );
+}
         if (message === "任務說明") {
           await reply(
             event.replyToken,
