@@ -1,5 +1,4 @@
 
-
 export default {
   async fetch(request, env) {
     if (request.method === "GET") {
@@ -18,7 +17,6 @@ export default {
         return new Response("Missing configuration", { status: 500 });
       }
 
-      // LINE 簽章驗證
       const key = await crypto.subtle.importKey(
         "raw",
         new TextEncoder().encode(env.LINE_CHANNEL_SECRET),
@@ -43,7 +41,6 @@ export default {
 
       const data = JSON.parse(body);
 
-      // 共用函式：LINE 回覆
       async function reply(token, message) {
         const result = await fetch(
           "https://api.line.me/v2/bot/message/reply",
@@ -65,7 +62,6 @@ export default {
         }
       }
 
-      // 共用函式：查詢人員
       async function getMember(userId) {
         return await env.DB.prepare(
           `SELECT line_user_id, display_name, role, shift
@@ -74,7 +70,6 @@ export default {
         ).bind(userId).first();
       }
 
-      // 共用函式：任務紀錄
       async function addLog(taskId, name, action, detail) {
         await env.DB.prepare(
           `INSERT INTO task_logs
@@ -83,7 +78,6 @@ export default {
         ).bind(taskId, name, action, detail).run();
       }
 
-      // 共用函式：查詢指定負責人姓名
       async function getAssigneeName(userId) {
         if (!userId) return "自由承接";
 
@@ -134,6 +128,7 @@ export default {
             "我的ID：查詢 LINE ID\n" +
             "我的身分：查詢管理身分\n" +
             "新增任務 任務內容：單筆新增\n" +
+            "新增任務 夜班 莫堡安：指定負責人\n" +
             "任務列表：查詢未結案任務\n" +
             "承接 任務編號：承接任務\n" +
             "我的任務：查詢處理中任務\n" +
@@ -142,7 +137,7 @@ export default {
             "批次新增任務\n" +
             "1. 設備點檢\n" +
             "2. 產出確認\n\n" +
-            "指定負責人：\n" +
+            "指定負責人批次新增：\n" +
             "批次新增任務 夜班 莫堡安\n" +
             "1. 設備點檢\n" +
             "2. 產出確認"
@@ -204,10 +199,7 @@ export default {
           }
 
           if (tasks.length > 1) {
-            await reply(
-              token,
-              "你目前有多筆處理中任務，請先使用「我的任務」確認。"
-            );
+            await reply(token, "你目前有多筆處理中任務，請先使用「我的任務」確認。");
             continue;
           }
 
@@ -309,6 +301,60 @@ export default {
           continue;
         }
 
+        // 指定班別及負責人的單筆新增
+        if (/^新增任務\s+(日班|夜班)\s+.+/.test(message)) {
+          const lines = message.split("\n");
+          const match = lines[0].trim().match(
+            /^新增任務\s+(日班|夜班)\s+(.+)$/
+          );
+
+          const shift = match[1];
+          const assigneeName = match[2].trim();
+          const title = lines.slice(1).join("\n").trim();
+
+          if (!title) {
+            await reply(
+              token,
+              "請在下一行輸入任務內容。\n\n範例：\n新增任務 夜班 莫堡安\n設備點檢確認"
+            );
+            continue;
+          }
+
+          const assigned = await env.DB.prepare(
+            `SELECT line_user_id
+             FROM members
+             WHERE display_name = ?
+               AND shift = ?
+               AND role = '組長'
+               AND active = 1`
+          ).bind(assigneeName, shift).first();
+
+          if (!assigned) {
+            await reply(
+              token,
+              `找不到有效的組長：${assigneeName}\n班別：${shift}`
+            );
+            continue;
+          }
+
+          const result = await env.DB.prepare(
+            `INSERT INTO tasks
+             (title, assigned_by, assignee, shift, status)
+             VALUES (?, ?, ?, ?, '待接收')`
+          ).bind(title, operator, assigned.line_user_id, shift).run();
+
+          await reply(
+            token,
+            `【指定任務建立成功】\n\n` +
+            `任務編號：#${result.meta.last_row_id}\n` +
+            `任務內容：${title}\n` +
+            `負責班別：${shift}\n` +
+            `指定負責人：${assigneeName}\n` +
+            `目前狀態：待接收`
+          );
+          continue;
+        }
+
         // 批次新增任務
         if (message.startsWith("批次新增任務")) {
           const lines = message.split("\n");
@@ -383,7 +429,7 @@ export default {
           continue;
         }
 
-        // 單筆新增任務
+        // 原本的單筆自由承接新增
         if (message.startsWith("新增任務 ")) {
           const title = message.slice(5).trim();
 
