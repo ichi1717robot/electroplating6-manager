@@ -1,4 +1,5 @@
 
+
 export default {
   async fetch(request, env) {
     if (request.method === "GET") {
@@ -13,10 +14,11 @@ export default {
       const body = await request.text();
       const signature = request.headers.get("x-line-signature");
 
-      if (!signature || !env.LINE_CHANNEL_SECRET || !env.LINE_CHANNEL_ACCESS_TOKEN) {
+      if (!signature || !env.LINE_CHANNEL_SECRET || !env.LINE_CHANNEL_ACCESS_TOKEN || !env.DB) {
         return new Response("Missing configuration", { status: 500 });
       }
 
+      // LINE 簽章驗證
       const key = await crypto.subtle.importKey(
         "raw",
         new TextEncoder().encode(env.LINE_CHANNEL_SECRET),
@@ -41,7 +43,8 @@ export default {
 
       const data = JSON.parse(body);
 
-      async function reply(replyToken, message) {
+      // 共用函式：LINE 回覆
+      async function reply(token, message) {
         const result = await fetch(
           "https://api.line.me/v2/bot/message/reply",
           {
@@ -51,7 +54,7 @@ export default {
               Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`
             },
             body: JSON.stringify({
-              replyToken,
+              replyToken: token,
               messages: [{ type: "text", text: message }]
             })
           }
@@ -60,6 +63,37 @@ export default {
         if (!result.ok) {
           console.error("LINE reply error:", await result.text());
         }
+      }
+
+      // 共用函式：查詢人員
+      async function getMember(userId) {
+        return await env.DB.prepare(
+          `SELECT line_user_id, display_name, role, shift
+           FROM members
+           WHERE line_user_id = ? AND active = 1`
+        ).bind(userId).first();
+      }
+
+      // 共用函式：任務紀錄
+      async function addLog(taskId, name, action, detail) {
+        await env.DB.prepare(
+          `INSERT INTO task_logs
+           (task_id, operator, action, detail)
+           VALUES (?, ?, ?, ?)`
+        ).bind(taskId, name, action, detail).run();
+      }
+
+      // 共用函式：查詢指定負責人姓名
+      async function getAssigneeName(userId) {
+        if (!userId) return "自由承接";
+
+        const member = await env.DB.prepare(
+          `SELECT display_name
+           FROM members
+           WHERE line_user_id = ?`
+        ).bind(userId).first();
+
+        return member?.display_name || "未登記人員";
       }
 
       for (const event of data.events || []) {
@@ -71,41 +105,38 @@ export default {
 
         const message = event.message.text.trim();
         const operator = event.source?.userId || "未知使用者";
+        const token = event.replyToken;
 
-        // 我的 LINE ID
+        // 我的ID
         if (message === "我的ID") {
-          await reply(event.replyToken, `你的 LINE User ID：\n${operator}`);
+          await reply(token, `你的 LINE User ID：\n${operator}`);
+          continue;
         }
 
         // 我的身分
-        else if (message === "我的身分") {
-          const member = await env.DB.prepare(
-            `SELECT display_name, role, shift
-             FROM members
-             WHERE line_user_id = ? AND active = 1`
-          ).bind(operator).first();
+        if (message === "我的身分") {
+          const member = await getMember(operator);
 
-          if (!member) {
-            await reply(event.replyToken, "尚未登記管理人員身分。");
-          } else {
-            await reply(
-              event.replyToken,
-              `【管理人員身分】\n姓名：${member.display_name}\n職務：${member.role}\n班別：${member.shift}`
-            );
-          }
+          await reply(
+            token,
+            member
+              ? `【管理人員身分】\n姓名：${member.display_name}\n職務：${member.role}\n班別：${member.shift || "未設定"}`
+              : "尚未登記管理人員身分。"
+          );
+          continue;
         }
 
-        // 使用說明
-        else if (message === "任務說明") {
+        // 任務說明
+        if (message === "任務說明") {
           await reply(
-            event.replyToken,
+            token,
             "【電鍍六課管理中心】\n\n" +
             "我的ID：查詢 LINE ID\n" +
             "我的身分：查詢管理身分\n" +
             "新增任務 任務內容：單筆新增\n" +
             "任務列表：查詢未結案任務\n" +
             "承接 任務編號：承接任務\n" +
-            "我的任務：查詢自己處理中的任務\n" +
+            "我的任務：查詢處理中任務\n" +
             "完成：回報任務完成\n\n" +
             "批次新增任務：\n" +
             "批次新增任務\n" +
@@ -116,90 +147,73 @@ export default {
             "1. 設備點檢\n" +
             "2. 產出確認"
           );
+          continue;
         }
 
         // 我的任務
-        else if (message === "我的任務") {
-          const member = await env.DB.prepare(
-            `SELECT display_name, role
-             FROM members
-             WHERE line_user_id = ? AND active = 1`
-          ).bind(operator).first();
+        if (message === "我的任務") {
+          const member = await getMember(operator);
 
           if (!member || member.role !== "組長") {
-            await reply(event.replyToken, "只有已登記的組長可以查詢此功能。");
+            await reply(token, "只有已登記的組長可以查詢此功能。");
             continue;
           }
 
           const result = await env.DB.prepare(
             `SELECT id, title, status, shift
              FROM tasks
-             WHERE accepted_by = ?
-               AND status = '處理中'
+             WHERE accepted_by = ? AND status = '處理中'
              ORDER BY id DESC`
           ).bind(operator).all();
 
           const tasks = result.results || [];
 
-          if (tasks.length === 0) {
-            await reply(event.replyToken, "目前沒有由你處理中的任務。");
-          } else {
-            const output = tasks.map(task =>
-              `#${task.id} ${task.title}\n狀態：${task.status}\n班別：${task.shift || "不限"}`
-            );
-
-            await reply(
-              event.replyToken,
-              "【我的處理中任務】\n\n" + output.join("\n\n")
-            );
-          }
+          await reply(
+            token,
+            tasks.length
+              ? "【我的處理中任務】\n\n" +
+                tasks.map(t =>
+                  `#${t.id} ${t.title}\n狀態：${t.status}\n班別：${t.shift || "不限"}`
+                ).join("\n\n")
+              : "目前沒有由你處理中的任務。"
+          );
+          continue;
         }
 
-        // 完成任務
-        else if (message === "完成") {
-          const member = await env.DB.prepare(
-            `SELECT display_name, role
-             FROM members
-             WHERE line_user_id = ? AND active = 1`
-          ).bind(operator).first();
+        // 完成回報
+        if (message === "完成") {
+          const member = await getMember(operator);
 
           if (!member || member.role !== "組長") {
-            await reply(event.replyToken, "只有已登記的組長可以回報完成。");
+            await reply(token, "只有已登記的組長可以回報完成。");
             continue;
           }
 
           const result = await env.DB.prepare(
             `SELECT id, title
              FROM tasks
-             WHERE accepted_by = ?
-               AND status = '處理中'
+             WHERE accepted_by = ? AND status = '處理中'
              ORDER BY id DESC`
           ).bind(operator).all();
 
           const tasks = result.results || [];
 
           if (tasks.length === 0) {
-            await reply(event.replyToken, "目前沒有你可以回報完成的處理中任務。");
+            await reply(token, "目前沒有你可以回報完成的處理中任務。");
             continue;
           }
 
           if (tasks.length > 1) {
-            const output = tasks.map(task =>
-              `#${task.id} ${task.title}`
-            );
-
             await reply(
-              event.replyToken,
-              "你目前有多筆處理中任務，請先確認要回報哪一筆：\n\n" +
-              output.join("\n\n") +
-              "\n\n請先使用「我的任務」確認。"
+              token,
+              "你目前有多筆處理中任務，請先使用「我的任務」確認。"
             );
             continue;
           }
 
           const task = tasks[0];
 
-          const updateResult = await env.DB.prepare(
+          const update = await env.DB.prepare(
             `UPDATE tasks
              SET status = '待主管確認',
                  completion_note = '完成',
@@ -209,44 +223,35 @@ export default {
                AND status = '處理中'`
           ).bind(task.id, operator).run();
 
-          if (updateResult.meta.changes !== 1) {
-            await reply(event.replyToken, "回報失敗，請重新查詢任務狀態。");
+          if (update.meta.changes !== 1) {
+            await reply(token, "回報失敗，請重新查詢任務狀態。");
             continue;
           }
 
-          await env.DB.prepare(
-            `INSERT INTO task_logs
-             (task_id, operator, action, detail)
-             VALUES (?, ?, ?, ?)`
-          ).bind(
+          await addLog(
             task.id,
             member.display_name,
             "完成回報",
             "組長回覆完成，等待主管確認。"
-          ).run();
+          );
 
           await reply(
-            event.replyToken,
+            token,
             `【完成回報成功】\n\n` +
             `任務編號：#${task.id}\n` +
             `任務內容：${task.title}\n` +
             `回報人：${member.display_name}\n` +
             `目前狀態：待主管確認`
           );
+          continue;
         }
 
         // 承接任務
-        else if (/^承接\s+\d+$/.test(message)) {
-          const member = await env.DB.prepare(
-            `SELECT line_user_id, display_name, role, shift
-             FROM members
-             WHERE line_user_id = ?
-               AND active = 1
-               AND role = '組長'`
-          ).bind(operator).first();
+        if (/^承接\s+\d+$/.test(message)) {
+          const member = await getMember(operator);
 
-          if (!member) {
-            await reply(event.replyToken, "權限不足：只有已登記且啟用的組長可以承接任務。");
+          if (!member || member.role !== "組長") {
+            await reply(token, "權限不足：只有已登記且啟用的組長可以承接任務。");
             continue;
           }
 
@@ -254,24 +259,20 @@ export default {
 
           const task = await env.DB.prepare(
             `SELECT id, title, status, assignee, shift
-             FROM tasks
-             WHERE id = ?`
+             FROM tasks WHERE id = ?`
           ).bind(taskId).first();
 
           if (!task) {
-            await reply(event.replyToken, `找不到任務編號 #${taskId}。`);
+            await reply(token, `找不到任務編號 #${taskId}。`);
             continue;
           }
 
-          if (task.status !== "待承接" && task.status !== "待接收") {
-            await reply(
-              event.replyToken,
-              `任務 #${taskId} 目前狀態為「${task.status}」，無法承接。`
-            );
+          if (!["待承接", "待接收"].includes(task.status)) {
+            await reply(token, `任務 #${taskId} 目前狀態為「${task.status}」，無法承接。`);
             continue;
           }
 
-          const updateResult = await env.DB.prepare(
+          const update = await env.DB.prepare(
             `UPDATE tasks
              SET accepted_by = ?,
                  accepted_at = CURRENT_TIMESTAMP,
@@ -281,54 +282,35 @@ export default {
                AND accepted_by IS NULL`
           ).bind(operator, taskId).run();
 
-          if (updateResult.meta.changes !== 1) {
-            await reply(
-              event.replyToken,
-              `任務 #${taskId} 承接失敗，可能已由其他組長承接。`
-            );
+          if (update.meta.changes !== 1) {
+            await reply(token, `任務 #${taskId} 承接失敗，可能已由其他組長承接。`);
             continue;
           }
 
-          // 將原指定負責人的 LINE ID 轉換為姓名
-          let originalAssignee = "自由承接";
+          const original = await getAssigneeName(task.assignee);
 
-          if (task.assignee) {
-            const assignedMember = await env.DB.prepare(
-              `SELECT display_name
-               FROM members
-               WHERE line_user_id = ?`
-            ).bind(task.assignee).first();
-
-            originalAssignee = assignedMember
-              ? assignedMember.display_name
-              : "未登記人員";
-          }
-
-          await env.DB.prepare(
-            `INSERT INTO task_logs
-             (task_id, operator, action, detail)
-             VALUES (?, ?, ?, ?)`
-          ).bind(
+          await addLog(
             taskId,
             member.display_name,
             "承接任務",
-            `由 ${member.display_name}（${member.shift || "班別未設定"}）承接任務；原指定負責人：${originalAssignee}`
-          ).run();
+            `由 ${member.display_name}（${member.shift || "班別未設定"}）承接；原指定負責人：${original}`
+          );
 
           await reply(
-            event.replyToken,
+            token,
             `【任務承接成功】\n\n` +
             `任務編號：#${taskId}\n` +
             `任務內容：${task.title}\n` +
-            `原指定負責人：${originalAssignee}\n` +
+            `原指定負責人：${original}\n` +
             `實際承接人：${member.display_name}\n` +
             `承接班別：${member.shift || "未設定"}\n` +
             `目前狀態：處理中`
           );
+          continue;
         }
 
         // 批次新增任務
-        else if (message.startsWith("批次新增任務")) {
+        if (message.startsWith("批次新增任務")) {
           const lines = message.split("\n");
           const header = lines.shift().trim();
 
@@ -337,7 +319,7 @@ export default {
           );
 
           if (!match) {
-            await reply(event.replyToken, "格式錯誤，請使用：批次新增任務 夜班 莫堡安");
+            await reply(token, "格式錯誤，請使用：批次新增任務 夜班 莫堡安");
             continue;
           }
 
@@ -351,7 +333,7 @@ export default {
             .filter(Boolean);
 
           if (titles.length === 0 || titles.length > 20) {
-            await reply(event.replyToken, "請輸入1至20筆任務，每行一筆。");
+            await reply(token, "請輸入1至20筆任務，每行一筆。");
             continue;
           }
 
@@ -359,7 +341,7 @@ export default {
           let status = "待承接";
 
           if (assigneeName) {
-            const assignedMember = await env.DB.prepare(
+            const assigned = await env.DB.prepare(
               `SELECT line_user_id
                FROM members
                WHERE display_name = ?
@@ -368,15 +350,12 @@ export default {
                  AND active = 1`
             ).bind(assigneeName, shift).first();
 
-            if (!assignedMember) {
-              await reply(
-                event.replyToken,
-                `找不到有效的組長：${assigneeName}\n班別：${shift}`
-              );
+            if (!assigned) {
+              await reply(token, `找不到有效的組長：${assigneeName}\n班別：${shift}`);
               continue;
             }
 
-            assignee = assignedMember.line_user_id;
+            assignee = assigned.line_user_id;
             status = "待接收";
           }
 
@@ -390,27 +369,26 @@ export default {
 
           const results = await env.DB.batch(statements);
 
-          const output = titles.map((title, index) =>
-            `#${results[index]?.meta?.last_row_id ?? "已建立"} ${title}`
-          );
-
           await reply(
-            event.replyToken,
+            token,
             `【批次任務建立成功】\n\n` +
             `建立數量：${titles.length}筆\n` +
             `負責班別：${shift || "不限"}\n` +
             `負責人：${assigneeName || "自由承接"}\n` +
             `狀態：${status}\n\n` +
-            output.join("\n")
+            titles.map((title, i) =>
+              `#${results[i]?.meta?.last_row_id ?? "已建立"} ${title}`
+            ).join("\n")
           );
+          continue;
         }
 
         // 單筆新增任務
-        else if (message.startsWith("新增任務 ")) {
+        if (message.startsWith("新增任務 ")) {
           const title = message.slice(5).trim();
 
           if (!title) {
-            await reply(event.replyToken, "請輸入任務內容。");
+            await reply(token, "請輸入任務內容。");
             continue;
           }
 
@@ -420,57 +398,49 @@ export default {
           ).bind(title, operator).run();
 
           await reply(
-            event.replyToken,
+            token,
             `任務建立成功！\n編號：${result.meta.last_row_id}\n內容：${title}\n狀態：待承接`
           );
+          continue;
         }
 
-        // 查詢未結案任務
-        else if (message === "任務列表") {
+        // 任務列表
+        if (message === "任務列表") {
           const result = await env.DB.prepare(
-            `SELECT id, title, status, deadline, shift, assignee
+            `SELECT
+               tasks.id,
+               tasks.title,
+               tasks.status,
+               tasks.deadline,
+               tasks.shift,
+               members.display_name AS assignee_name
              FROM tasks
-             WHERE status != '已結案'
-             ORDER BY id DESC
+             LEFT JOIN members
+               ON tasks.assignee = members.line_user_id
+             WHERE tasks.status != '已結案'
+             ORDER BY tasks.id DESC
              LIMIT 20`
           ).all();
 
           const tasks = result.results || [];
 
           if (tasks.length === 0) {
-            await reply(event.replyToken, "目前沒有未結案任務。");
-          } else {
-            const output = [];
-
-            for (const task of tasks) {
-              let assignedName = "自由承接";
-
-              if (task.assignee) {
-                const assignedMember = await env.DB.prepare(
-                  `SELECT display_name
-                   FROM members
-                   WHERE line_user_id = ?`
-                ).bind(task.assignee).first();
-
-                assignedName = assignedMember
-                  ? assignedMember.display_name
-                  : "未登記人員";
-              }
-
-              output.push(
-                `#${task.id} ${task.title}\n` +
-                `狀態：${task.status}\n` +
-                `班別：${task.shift || "不限"}\n` +
-                `原指定負責人：${assignedName}\n` +
-                `期限：${task.deadline || "未設定"}`
-              );
-            }
-
-            await reply(
-              event.replyToken,
-              "【未結案任務】\n\n" + output.join("\n\n")
-            );
+            await reply(token, "目前沒有未結案任務。");
+            continue;
           }
+
+          const output = tasks.map(task =>
+            `#${task.id} ${task.title}\n` +
+            `狀態：${task.status}\n` +
+            `班別：${task.shift || "不限"}\n` +
+            `原指定負責人：${task.assignee_name || "自由承接"}\n` +
+            `期限：${task.deadline || "未設定"}`
+          );
+
+          await reply(
+            token,
+            "【未結案任務】\n\n" + output.join("\n\n")
+          );
         }
       }
 
