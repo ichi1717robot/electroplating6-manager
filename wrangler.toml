@@ -1,3 +1,7 @@
 name = "electroplating6-manager"
 main = "src/index.js"
 compatibility_date = "2026-12-19"
+[[d1_databases]]
+binding = "DB"
+database_name = "electroplating6-db"
+database_id = "75a19ab2-b6f5-40e0-8a69-4745ed4718af"
