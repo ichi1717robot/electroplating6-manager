@@ -1,4 +1,12 @@
 
+const FIXED_TASKS = [
+  "DVCP4 點檢確認",
+  "DVCP5 點檢確認",
+  "十六軸一線點檢確認",
+  "八軸二線點檢確認",
+  "柯茂蝕薄銅點檢確認"
+];
+
 export default {
   async fetch(request, env) {
     if (request.method === "GET") {
@@ -13,7 +21,12 @@ export default {
       const body = await request.text();
       const signature = request.headers.get("x-line-signature");
 
-      if (!signature || !env.LINE_CHANNEL_SECRET || !env.LINE_CHANNEL_ACCESS_TOKEN || !env.DB) {
+      if (
+        !signature ||
+        !env.LINE_CHANNEL_SECRET ||
+        !env.LINE_CHANNEL_ACCESS_TOKEN ||
+        !env.DB
+      ) {
         return new Response("Missing configuration", { status: 500 });
       }
 
@@ -82,8 +95,7 @@ export default {
         if (!userId) return "自由承接";
 
         const member = await env.DB.prepare(
-          `SELECT display_name
-           FROM members
+          `SELECT display_name FROM members
            WHERE line_user_id = ?`
         ).bind(userId).first();
 
@@ -100,6 +112,22 @@ export default {
         const message = event.message.text.trim();
         const operator = event.source?.userId || "未知使用者";
         const token = event.replyToken;
+
+        // 自動記錄管理群組 ID
+        if (
+          event.source?.type === "group" &&
+          event.source.groupId
+        ) {
+          await env.DB.prepare(
+            `INSERT INTO bot_settings
+             (setting_key, setting_value)
+             VALUES ('line_group_id', ?)
+             ON CONFLICT(setting_key)
+             DO UPDATE SET
+               setting_value = excluded.setting_value,
+               updated_at = CURRENT_TIMESTAMP`
+          ).bind(event.source.groupId).run();
+        }
 
         // 我的ID
         if (message === "我的ID") {
@@ -132,15 +160,9 @@ export default {
             "任務列表：查詢未結案任務\n" +
             "承接 任務編號：承接任務\n" +
             "我的任務：查詢處理中任務\n" +
-            "完成：回報任務完成\n\n" +
-            "批次新增任務：\n" +
-            "批次新增任務\n" +
-            "1. 設備點檢\n" +
-            "2. 產出確認\n\n" +
-            "指定負責人批次新增：\n" +
-            "批次新增任務 夜班 莫堡安\n" +
-            "1. 設備點檢\n" +
-            "2. 產出確認"
+            "完成：回報任務完成\n" +
+            "批次新增任務：批次新增\n" +
+            "批次新增任務 夜班 莫堡安：指定批次負責人"
           );
           continue;
         }
@@ -330,10 +352,7 @@ export default {
           ).bind(assigneeName, shift).first();
 
           if (!assigned) {
-            await reply(
-              token,
-              `找不到有效的組長：${assigneeName}\n班別：${shift}`
-            );
+            await reply(token, `找不到有效的組長：${assigneeName}\n班別：${shift}`);
             continue;
           }
 
@@ -483,10 +502,7 @@ export default {
             `期限：${task.deadline || "未設定"}`
           );
 
-          await reply(
-            token,
-            "【未結案任務】\n\n" + output.join("\n\n")
-          );
+          await reply(token, "【未結案任務】\n\n" + output.join("\n\n"));
         }
       }
 
@@ -495,6 +511,80 @@ export default {
     } catch (error) {
       console.error("Webhook error:", error);
       return new Response("Internal Server Error", { status: 500 });
+    }
+  },
+
+  // 每日自動發布固定任務
+  async scheduled(controller, env, ctx) {
+    try {
+      const date = new Date(controller.scheduledTime);
+      const hour = date.getUTCHours();
+
+      const shift = hour === 0
+        ? "日班"
+        : hour === 12
+          ? "夜班"
+          : null;
+
+      if (!shift) {
+        console.error("未知的排程時間：", date.toISOString());
+        return;
+      }
+
+      const setting = await env.DB.prepare(
+        `SELECT setting_value
+         FROM bot_settings
+         WHERE setting_key = 'line_group_id'`
+      ).first();
+
+      if (!setting?.setting_value) {
+        console.error("尚未記錄 LINE 管理群組 ID。");
+        return;
+      }
+
+      const groupId = setting.setting_value;
+      const statements = FIXED_TASKS.map(title =>
+        env.DB.prepare(
+          `INSERT INTO tasks
+           (title, assigned_by, shift, status)
+           VALUES (?, 'SYSTEM', ?, '待承接')`
+        ).bind(title, shift)
+      );
+
+      const results = await env.DB.batch(statements);
+
+      const lines = FIXED_TASKS.map((title, index) =>
+        `#${results[index]?.meta?.last_row_id ?? "已建立"} ${title}`
+      );
+
+      const message =
+        `【${shift}每日固定任務】\n\n` +
+        `發布時間：${shift === "日班" ? "08:10" : "20:10"}\n` +
+        `建立數量：${FIXED_TASKS.length}筆\n` +
+        `狀態：待承接\n` +
+        `負責人：自由承接\n\n` +
+        lines.join("\n");
+
+      const response = await fetch(
+        "https://api.line.me/v2/bot/message/push",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`
+          },
+          body: JSON.stringify({
+            to: groupId,
+            messages: [{ type: "text", text: message }]
+          })
+        }
+      );
+
+      if (!response.ok) {
+        console.error("LINE push error:", await response.text());
+      }
+    } catch (error) {
+      console.error("Scheduled task error:", error);
     }
   }
 };
