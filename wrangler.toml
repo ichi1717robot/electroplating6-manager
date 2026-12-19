@@ -1,4 +1,3 @@
-
 name = "electroplating6-manager"
 main = "src/index.js"
 compatibility_date = "2026-12-19"
